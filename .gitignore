@@ -1,0 +1,20 @@
+# 虚拟环境
+.venv/
+venv/
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 音频与字幕（有版权 + 大文件，不入库）
+*.mp3
+*.wav
+*.m4a
+*.lrc
+
+# 模型权重（如果误放进项目目录）
+*.bin
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
