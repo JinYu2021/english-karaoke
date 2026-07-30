@@ -117,9 +117,20 @@ def embed_uslt(mp3_path, lyrics_text):
     tags.save(mp3_path)
 
 
+def find_latest_audio():
+    """自动找最新的音频文件（.mp3 或其它常见音频格式）"""
+    audio_exts = ('.mp3', '.wav', '.m4a', '.flac', '.ogg')
+    files = []
+    for ext in audio_exts:
+        files.extend([f for f in os.listdir('.') if f.lower().endswith(ext)])
+    if not files:
+        return None
+    return max(files, key=lambda f: os.path.getmtime(f))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("audio", help="输入音频（.mp3 才能内嵌；其它格式只出 .lrc）")
+    ap.add_argument("audio", nargs='?', default=None, help="输入音频（不指定则自动找最新的）")
     ap.add_argument("--model", default="small.en",
                     help="faster-whisper 模型: tiny.en/base.en/small.en/medium.en（默认 small.en）")
     ap.add_argument("--lang", default="en", help="语言代码（默认 en）")
@@ -128,7 +139,9 @@ def main():
     ap.add_argument("--no-embed", action="store_true", help="不内嵌，只生成 lrc")
     args = ap.parse_args()
 
-    audio = args.audio
+    audio = args.audio or find_latest_audio()
+    if not audio:
+        sys.exit("没有找到音频文件，请指定音频路径或把音频文件放在当前目录")
     if not os.path.isfile(audio):
         sys.exit(f"找不到文件: {audio}")
     stem, ext = os.path.splitext(audio)
