@@ -4,6 +4,7 @@
 import argparse
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -21,29 +22,142 @@ def fmt(t):
     return f'[{minutes:02d}:{seconds:02d}.{hundredths:02d}]'
 
 
-def group_words(words, max_chars=90, max_duration=12, max_gap=0.65):
-    """保留识别顺序及文字，仅按标点、长度、停顿分行。"""
-    group = []
-    for word in words:
-        start, end, text = word
-        if group and (start - group[-1][1] > max_gap
-                      or end - group[0][0] > max_duration
-                      or len(' '.join(w[2] for w in group)) + 1 + len(text) > max_chars):
-            yield group
-            group = []
-        group.append(word)
-        if text.rstrip('\"\'”’)]').endswith(('.', '?', '!')):
-            yield group
-            group = []
-    if group:
-        yield group
+# 仅处理显示空格；不修改识别出的单词、标点或词级时间。
+def separator(left, right):
+    if not left or not right:
+        return ''
+    if right[0] in ',.!?;:%)]}”’' or right.startswith(('-', '—', "n't", "'s", "'re", "'ve", "'ll", "'d", "'m")):
+        return ''
+    if left[-1] in '([{“‘$£€-' or left == "'":
+        return ''
+    return ' '
+
+
+def render_text(words):
+    out = ''
+    prev = ''
+    for _, _, text in words:
+        out += separator(prev, text) + text
+        prev = text
+    return out
+
+
+ABBREVIATIONS = {'mr.', 'mrs.', 'ms.', 'dr.', 'prof.', 'sr.', 'jr.', 'st.',
+                 'vs.', 'etc.', 'e.g.', 'i.e.', 'a.m.', 'p.m.', 'u.s.', 'u.k.'}
+PROTECTED_LEFT = set('a an the my your his her its our their this that these those '
+                     'of to in on at for from with by into onto about as than '
+                     'and or but so if because which who whose when while although '
+                     'very really pretty quite just not no some any every each '
+                     'i you he she it we they can could will would should must '
+                     'have has had am is are was were do does did'.split())
+CONNECTORS = set('but so because although while whereas which who when if since '
+                 'unless yet and'.split())
+
+
+def normalized(text):
+    return text.lower().strip(' ,.!?;:\"\'“”‘’()[]')
+
+
+def sentence_end(text):
+    t = text.rstrip('\"\'”’)]}')
+    if t.lower() in ABBREVIATIONS or re.fullmatch(r'(?:[A-Za-z]\.)+', t):
+        return False
+    if t.endswith(('...', '…')):
+        return False
+    return t.endswith(('.', '?', '!'))
+
+
+def boundary_score(left, right, max_gap):
+    """None 表示不宜切开；分值只用于比较候选位置，不是语法判定。"""
+    l, r = left[2], right[2]
+    if not separator(l, r):
+        return None
+    if sentence_end(l):
+        return 100
+    if normalized(l) in PROTECTED_LEFT:
+        return None
+    # 保护常见短语内部（包括 a lot of、at all 等）。
+    if (normalized(l), normalized(r)) in {('lot','of'), ('lots','of'), ('kind','of'),
+        ('sort','of'), ('out','of'), ('end','of'), ('according','to'),
+        ('going','to'), ('used','to'), ('settled','down'), ('put','together')}:
+        return None
+    gap = right[0] - left[1]
+    if gap >= max_gap:
+        return 85
+    if l.endswith((';', ':')):
+        return 75
+    if l.endswith(','):
+        return 65
+    if normalized(r) in CONNECTORS:
+        return 55 + min(10, max(0, gap) * 20)
+    if gap >= max_gap * 0.5:
+        return 45
+    return None
+
+
+def group_words(words, max_chars=120, max_duration=15, max_gap=0.8):
+    """自然边界优先；长度为软目标，无可靠边界则允许长段。"""
+    words = list(words)
+    if not words:
+        return
+    # 第一轮：完整句末、明显停顿。避免在保护位置或标点前切开。
+    natural = []
+    start = 0
+    for i in range(1, len(words)):
+        score = boundary_score(words[i-1], words[i], max_gap)
+        if score is not None and score >= 85:
+            natural.append(words[start:i])
+            start = i
+    natural.append(words[start:])
+    # 第二轮：仅当长段有相对自然的候选边界时，才进行柔性分割。
+    groups = []
+    for chunk in natural:
+        while len(render_text(chunk)) > max_chars or chunk[-1][1] - chunk[0][0] > max_duration:
+            candidates = []
+            for i in range(4, len(chunk)-3):
+                score = boundary_score(chunk[i-1], chunk[i], max_gap)
+                if score is None:
+                    continue
+                length = len(render_text(chunk[:i]))
+                duration = chunk[i-1][1] - chunk[0][0]
+                if length < max_chars * .35 and duration < max_duration * .35:
+                    continue
+                distance = abs(length / max_chars - .85) + abs(duration / max_duration - .85) * .35
+                candidates.append((score - 35 * distance, i))
+            if not candidates:
+                break
+            _, i = max(candidates)
+            groups.append(chunk[:i])
+            chunk = chunk[i:]
+        groups.append(chunk)
+    # 第三轮：短残段优先并回，但保留独立的短句（如 I don't know.）。
+    i = 0
+    while i < len(groups):
+        g = groups[i]
+        short = len(render_text(g).split()) <= 3
+        if short and i > 0 and not sentence_end(groups[i-1][-1][2]):
+            prev = groups[i-1]
+            if g[0][0] - prev[-1][1] < max_gap * 1.5:
+                prev.extend(g)
+                groups.pop(i)
+                continue
+        if short and not sentence_end(g[-1][2]) and i+1 < len(groups):
+            nxt = groups[i+1]
+            if nxt[0][0] - g[-1][1] < max_gap * 1.5:
+                groups[i] = g + nxt
+                groups.pop(i+1)
+                continue
+        i += 1
+    yield from groups
 
 
 def transcribe_words(audio, args):
     from faster_whisper import WhisperModel
+    print('[1/3] 加载模型（缓存缺失时可能下载）…', flush=True)
     model = WhisperModel(args.model, device=args.device,
                          compute_type=args.compute_type or ('int8' if args.device == 'cpu' else 'float16'),
                          local_files_only=args.offline)
+    print('[2/3] 语音识别与逐词时间戳…', flush=True)
     segments, info = model.transcribe(str(audio), language=args.lang,
         word_timestamps=True, vad_filter=args.vad, beam_size=5)
     print(f'检测语言: {info.language} (p={info.language_probability:.2f})')
@@ -77,7 +191,7 @@ def build_lyrics(groups, title, artist):
         for start, end, text in group:
             t = ticks(start)
             if blocks and t <= blocks[-1][0]:
-                blocks[-1][1] += ' ' + text
+                blocks[-1][1] += separator(blocks[-1][1], text) + text
             else:
                 blocks.append([t, text])
         if not blocks:
@@ -87,8 +201,13 @@ def build_lyrics(groups, title, artist):
             print('警告：相邻字幕行时间重叠，请试听检查。', file=sys.stderr)
         end = max(ticks(max(w[1] for w in group)), blocks[-1][0] + 1)
         previous_end = end
-        spl.append(' '.join(fmt(t) + text for t, text in blocks) + ' ' + fmt(end))
-        plain.append(fmt(blocks[0][0]) + ' '.join(w[2] for w in group))
+        parts = []
+        prev = ''
+        for t, text in blocks:
+            parts.append(separator(prev, text) + fmt(t) + text)
+            prev = text
+        spl.append(''.join(parts) + ' ' + fmt(end))
+        plain.append(fmt(blocks[0][0]) + render_text(group))
     return '\n'.join(spl) + '\n', '\n'.join(plain) + '\n'
 
 
@@ -120,9 +239,9 @@ def main():
     ap.add_argument('--compute-type', default=None)
     ap.add_argument('--vad', action='store_true', help='启用 VAD；默认关闭，减少误删语音风险')
     ap.add_argument('--offline', action='store_true', help='仅使用已下载模型')
-    ap.add_argument('--max-chars', type=int, default=90)
-    ap.add_argument('--max-duration', type=float, default=12)
-    ap.add_argument('--max-gap', type=float, default=0.65)
+    ap.add_argument('--max-chars', type=int, default=120)
+    ap.add_argument('--max-duration', type=float, default=15)
+    ap.add_argument('--max-gap', type=float, default=0.8)
     ap.add_argument('--title', default=None)
     ap.add_argument('--artist', default='')
     ap.add_argument('--no-embed', action='store_true')
@@ -132,10 +251,11 @@ def main():
     audio = Path(args.audio).expanduser() if args.audio else find_latest_audio(Path(__file__).resolve().parent)
     if audio is None or not audio.is_file():
         ap.error('没有找到音频，请提供路径或将原始音频放入脚本目录')
-    print(f'输入: {audio}\n模型: {args.model} | 设备: {args.device} | VAD: {args.vad}')
+    print(f'输入: {audio}\n模型: {args.model} | 设备: {args.device} | VAD: {args.vad}', flush=True)
     words = transcribe_words(audio, args)
     if not words:
         sys.exit('未识别到语音，不生成字幕。')
+    print('[3/3] 自然分段与字幕输出…', flush=True)
     groups = list(group_words(words, args.max_chars, args.max_duration, args.max_gap))
     spl, plain = build_lyrics(groups, args.title or audio.stem, args.artist)
     spl_path = audio.with_suffix('.lrc')
