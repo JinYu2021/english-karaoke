@@ -1,182 +1,165 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-karaoke.py —— 本地词级卡拉OK字幕一条龙（零额度，全程离线）
-
-做的事：
-  1. 用 faster-whisper 转写音频，直接拿到每个词的 start/end（词级时间戳）
-  2. 生成椒盐音乐 SPL 逐字歌词（方括号内联时间戳，行尾补收尾时间戳）
-  3. 生成行级 LRC（给爱奇艺/网易云等只认整句高亮的播放器兜底）
-  4. 把 SPL 内嵌进 MP3 的 ID3(USLT) 标签 —— 单文件交付
-
-依赖（一次性，纯 pip，无需 ffmpeg/espeak/WSL）：
-    pip install faster-whisper mutagen
-
-用法：
-    python karaoke.py 音频.mp3
-    python karaoke.py 音频.mp3 --model small.en        # 默认 small.en，可换 base.en / medium.en
-    python karaoke.py 音频.mp3 --lang en --no-embed     # 只出 lrc 不内嵌
-
-输出（和输入同目录、同名）：
-    音频.mp3              ← 原文件不动
-    音频_karaoke.mp3      ← 内嵌逐字歌词的单文件
-    音频.lrc              ← 逐字 SPL（椒盐用）
-    音频_逐行.lrc         ← 行级（其它播放器用）
-"""
-
+"""本地英语词级卡拉 OK 字幕：faster-whisper -> SPL/LRC -> MP3 USLT。"""
 import argparse
+import math
 import os
+from pathlib import Path
 import shutil
 import sys
 
 
-def fmt(s: float) -> str:
-    """秒 -> [mm:ss.xx]（百分之一秒，椒盐 SPL/LRC 通用格式，分隔符是点不是冒号）"""
-    s = max(0.0, s)
-    m = int(s) // 60
-    sec = s - m * 60
-    return f"[{m:02d}:{sec:05.2f}]"
+def ticks(seconds):
+    if not math.isfinite(seconds):
+        raise ValueError('无效时间戳')
+    return max(0, int(seconds * 100 + 0.5))
 
 
-def transcribe_words(audio_path, model_size, lang):
-    """返回 [ (line_start, line_end, [(word_start, word_text), ...]), ... ]
-    每个 whisper segment 天然就是一行，segment.words 给词级时间。"""
+def fmt(t):
+    minutes, rest = divmod(t, 6000)
+    seconds, hundredths = divmod(rest, 100)
+    return f'[{minutes:02d}:{seconds:02d}.{hundredths:02d}]'
+
+
+def group_words(words, max_chars=90, max_duration=12, max_gap=0.65):
+    """保留识别顺序及文字，仅按标点、长度、停顿分行。"""
+    group = []
+    for word in words:
+        start, end, text = word
+        if group and (start - group[-1][1] > max_gap
+                      or end - group[0][0] > max_duration
+                      or len(' '.join(w[2] for w in group)) + 1 + len(text) > max_chars):
+            yield group
+            group = []
+        group.append(word)
+        if text.rstrip('\"\'”’)]').endswith(('.', '?', '!')):
+            yield group
+            group = []
+    if group:
+        yield group
+
+
+def transcribe_words(audio, args):
     from faster_whisper import WhisperModel
-
-    # CPU + int8 最省内存，适合无独显的笔记本；有 N 卡可改 device="cuda"
-    model = WhisperModel(model_size, device="cpu", compute_type="int8")
-    segments, info = model.transcribe(
-        audio_path,
-        language=lang,
-        word_timestamps=True,   # 关键：开词级时间戳
-        vad_filter=True,        # 过滤长静音，时间轴更干净
-        beam_size=5,
-    )
-    print(f"检测语言: {info.language} (p={info.language_probability:.2f})")
-
-    lines = []
+    model = WhisperModel(args.model, device=args.device,
+                         compute_type=args.compute_type or ('int8' if args.device == 'cpu' else 'float16'),
+                         local_files_only=args.offline)
+    segments, info = model.transcribe(str(audio), language=args.lang,
+        word_timestamps=True, vad_filter=args.vad, beam_size=5)
+    print(f'检测语言: {info.language} (p={info.language_probability:.2f})')
+    words = []
     for seg in segments:
-        words = getattr(seg, "words", None)
-        if not words:
-            # 极少数 segment 没词级数据时，整句当一个"词"，用 segment 时间
-            lines.append((seg.start, seg.end, [(seg.start, seg.text.strip())]))
+        items = []
+        for w in seg.words or []:
+            text = w.word.strip()
+            if text and w.start is not None and w.end is not None and math.isfinite(w.start) and math.isfinite(w.end):
+                items.append((float(w.start), max(float(w.start), float(w.end)), text))
+            elif text:
+                # 不丢弃文字；整段退回真实的段级时间，而非虚构词级时间。
+                items = []
+                break
+        if not items and seg.text.strip():
+            print('警告：缺少可靠词级时间戳，保留整段文本。', file=sys.stderr)
+            items = [(float(seg.start), float(seg.end), seg.text.strip())]
+        words.extend(items)
+        print(seg.text.strip(), flush=True)
+    return words
+
+
+def build_lyrics(groups, title, artist):
+    spl = [f'[ti:{title}]', f'[ar:{artist}]', '[al:English Listening]']
+    plain = spl[:2]
+    previous_end = -1
+    for group in groups:
+        # 在最终百分之一秒精度上校验，重复/逆序起点合并为一个高亮块，
+        # 避免捏造逐词时间或把最后一个词推到行尾之外。
+        blocks = []
+        for start, end, text in group:
+            t = ticks(start)
+            if blocks and t <= blocks[-1][0]:
+                blocks[-1][1] += ' ' + text
+            else:
+                blocks.append([t, text])
+        if not blocks:
             continue
-        wlist = []
-        for w in words:
-            txt = w.word.strip()        # faster-whisper 的 word 带前导空格，要 strip
-            if not txt:
-                continue
-            wlist.append((float(w.start), txt))
-        if not wlist:
-            continue
-        line_start = wlist[0][0]
-        line_end = float(seg.end)
-        lines.append((line_start, line_end, wlist))
-        print(f"  [{fmt(line_start)}] {' '.join(t for _, t in wlist)}")
-    return lines
+        # 相邻行重叠时保留真实起点，报告而非偷偷平移整个字幕。
+        if blocks[0][0] < previous_end:
+            print('警告：相邻字幕行时间重叠，请试听检查。', file=sys.stderr)
+        end = max(ticks(max(w[1] for w in group)), blocks[-1][0] + 1)
+        previous_end = end
+        spl.append(' '.join(fmt(t) + text for t, text in blocks) + ' ' + fmt(end))
+        plain.append(fmt(blocks[0][0]) + ' '.join(w[2] for w in group))
+    return '\n'.join(spl) + '\n', '\n'.join(plain) + '\n'
 
 
-def enforce_monotonic(line_start, line_end, wlist):
-    """保证词时间在 [line_start, line_end) 内严格递增（椒盐要求递增，否则忽略该标记）"""
-    fixed = []
-    prev = line_start - 0.001
-    for b, w in wlist:
-        b = min(max(b, line_start), line_end - 0.01)
-        if b <= prev:
-            b = prev + 0.01
-        fixed.append((b, w))
-        prev = b
-    return fixed
-
-
-def build_spl(lines, title, artist):
-    out = [f"[ti:{title}]", f"[ar:{artist}]", "[al:English Shadowing]"]
-    for ls, le, wlist in lines:
-        wlist = enforce_monotonic(ls, le, wlist)
-        parts = [f"{fmt(b)}{w}" for b, w in wlist]
-        out.append(" ".join(parts) + f" {fmt(le)}")   # 行尾收尾时间戳
-    return "\n".join(out) + "\n"
-
-
-def build_plain(lines, title, artist):
-    out = [f"[ti:{title}]", f"[ar:{artist}]"]
-    for ls, le, wlist in lines:
-        text = " ".join(w for _, w in wlist)
-        out.append(f"{fmt(ls)}{text}")
-    return "\n".join(out) + "\n"
-
-
-def embed_uslt(mp3_path, lyrics_text):
+def embed_uslt(mp3, lyrics):
     from mutagen.id3 import ID3, USLT, ID3NoHeaderError
     try:
-        tags = ID3(mp3_path)
+        tags = ID3(mp3)
     except ID3NoHeaderError:
         tags = ID3()
-    tags.delall("USLT")
-    tags.add(USLT(encoding=3, lang="eng", desc="", text=lyrics_text))
-    tags.save(mp3_path)
+    tags.delall('USLT')
+    tags.delall('SYLT')
+    tags.add(USLT(encoding=3, lang='eng', desc='', text=lyrics))
+    tags.save(mp3)
 
 
-def find_latest_audio():
-    """自动找最新的音频文件（.mp3 或其它常见音频格式）"""
-    audio_exts = ('.mp3', '.wav', '.m4a', '.flac', '.ogg')
-    files = []
-    for ext in audio_exts:
-        files.extend([f for f in os.listdir('.') if f.lower().endswith(ext)])
-    if not files:
-        return None
-    return max(files, key=lambda f: os.path.getmtime(f))
+def find_latest_audio(directory):
+    files = [p for p in Path(directory).iterdir() if p.is_file()
+             and p.suffix.lower() in {'.mp3', '.wav', '.m4a', '.flac', '.ogg'}
+             and not p.stem.lower().endswith(('_karaoke', '.lyrics'))]
+    return max(files, key=lambda p: p.stat().st_mtime) if files else None
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("audio", nargs='?', default=None, help="输入音频（不指定则自动找最新的）")
-    ap.add_argument("--model", default="small.en",
-                    help="faster-whisper 模型: tiny.en/base.en/small.en/medium.en（默认 small.en）")
-    ap.add_argument("--lang", default="en", help="语言代码（默认 en）")
-    ap.add_argument("--title", default=None)
-    ap.add_argument("--artist", default="")
-    ap.add_argument("--no-embed", action="store_true", help="不内嵌，只生成 lrc")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('audio', nargs='?', help='音频路径；省略则取脚本目录最新原始音频')
+    ap.add_argument('--model', default='medium.en')
+    ap.add_argument('--lang', default='en')
+    ap.add_argument('--device', choices=['cpu', 'cuda'], default='cpu')
+    ap.add_argument('--compute-type', default=None)
+    ap.add_argument('--vad', action='store_true', help='启用 VAD；默认关闭，减少误删语音风险')
+    ap.add_argument('--offline', action='store_true', help='仅使用已下载模型')
+    ap.add_argument('--max-chars', type=int, default=90)
+    ap.add_argument('--max-duration', type=float, default=12)
+    ap.add_argument('--max-gap', type=float, default=0.65)
+    ap.add_argument('--title', default=None)
+    ap.add_argument('--artist', default='')
+    ap.add_argument('--no-embed', action='store_true')
     args = ap.parse_args()
-
-    audio = args.audio or find_latest_audio()
-    if not audio:
-        sys.exit("没有找到音频文件，请指定音频路径或把音频文件放在当前目录")
-    if not os.path.isfile(audio):
-        sys.exit(f"找不到文件: {audio}")
-    stem, ext = os.path.splitext(audio)
-    base = os.path.basename(stem)
-    title = args.title or base
-
-    print(f"== 转写中（{args.model}, CPU/int8）… 首次运行会下载模型，请保持联网 ==")
-    lines = transcribe_words(audio, args.model, args.lang)
-    if not lines:
-        sys.exit("没有转写到任何内容。")
-    nwords = sum(len(w) for _, _, w in lines)
-    print(f"== 完成: {len(lines)} 行 / {nwords} 词 ==")
-
-    spl = build_spl(lines, title, args.artist)
-    plain = build_plain(lines, title, args.artist)
-
-    spl_path = stem + ".lrc"
-    plain_path = stem + "_逐行.lrc"
-    with open(spl_path, "w", encoding="utf-8") as f:
-        f.write(spl)
-    with open(plain_path, "w", encoding="utf-8") as f:
-        f.write(plain)
-    print(f"写出逐字 SPL: {spl_path}")
-    print(f"写出行级 LRC: {plain_path}")
-
-    if not args.no_embed and ext.lower() == ".mp3":
-        out_mp3 = stem + "_karaoke.mp3"
-        shutil.copy(audio, out_mp3)
-        embed_uslt(out_mp3, spl)
-        print(f"写出内嵌单文件: {out_mp3}")
-    elif ext.lower() != ".mp3":
-        print("（输入非 .mp3，跳过内嵌；把同名 .lrc 和音频放一起即可被椒盐读取）")
-
-    print("全部完成。")
+    if min(args.max_chars, args.max_duration, args.max_gap) <= 0:
+        ap.error('分段参数必须大于零')
+    audio = Path(args.audio).expanduser() if args.audio else find_latest_audio(Path(__file__).resolve().parent)
+    if audio is None or not audio.is_file():
+        ap.error('没有找到音频，请提供路径或将原始音频放入脚本目录')
+    print(f'输入: {audio}\n模型: {args.model} | 设备: {args.device} | VAD: {args.vad}')
+    words = transcribe_words(audio, args)
+    if not words:
+        sys.exit('未识别到语音，不生成字幕。')
+    groups = list(group_words(words, args.max_chars, args.max_duration, args.max_gap))
+    spl, plain = build_lyrics(groups, args.title or audio.stem, args.artist)
+    spl_path = audio.with_suffix('.lrc')
+    plain_path = audio.with_name(audio.stem + '_逐行.lrc')
+    spl_path.write_text(spl, encoding='utf-8')
+    plain_path.write_text(plain, encoding='utf-8')
+    print(f'生成: {spl_path}\n生成: {plain_path}')
+    if not args.no_embed and audio.suffix.lower() == '.mp3':
+        out = audio.with_name(audio.stem + '_karaoke.mp3')
+        temp = out.with_name(out.name + '.tmp')
+        try:
+            shutil.copy2(audio, temp)
+            embed_uslt(temp, spl)
+            os.replace(temp, out)
+        finally:
+            if temp.exists():
+                temp.unlink()
+        # 内嵌不生效时也可直接读取同名外置歌词。
+        out.with_suffix('.lrc').write_text(spl, encoding='utf-8')
+        print(f'生成: {out}\n生成: {out.with_suffix(".lrc")}')
+    elif audio.suffix.lower() != '.mp3':
+        print('非 MP3 输入，仅生成外置歌词。')
+    print(f'完成：{len(groups)} 行；原始音频未修改。')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
